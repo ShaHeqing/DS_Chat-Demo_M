@@ -1,18 +1,25 @@
 /*
  * Sidebar swipe gestures for the Chat Demo WebView shell.
  *
- * The web bundle is prebuilt, and its sidebar is mounted lazily and has no
- * transition of its own. This script (injected by MainActivity) adds:
+ * The web bundle is prebuilt, and its sidebar has no transition of its own.
+ * This script (injected by MainActivity) adds:
+ *
+ *   - narrow layouts (< 768px, portrait phones): the sidebar is a mobile
+ *     overlay drawer mounted lazily; it is moved with translateX()
+ *   - wide layouts (>= 768px, landscape phones and tablets): the sidebar is a
+ *     permanent flex column; it is moved with a negative margin-left so the
+ *     chat area expands and contracts with it
+ *
+ * Both layouts support:
  *
  *   - closed: swipe right anywhere on the page to pull the sidebar in
  *             (text fields, horizontal scrollers and modal dialogs are ignored)
- *   - open:   swipe left on the sidebar (or on its invisible mask) to push it out
+ *   - open:   swipe left anywhere on the page to push it out
  *
- * The drawer follows the finger 1:1. On release it settles with a
- * velocity-aware spring. A new touch during the spring freezes the drawer
- * exactly where it is, so it can be grabbed and dragged either way instead of
- * waiting for the animation to finish. Taps and vertical scrolling are left
- * untouched.
+ * The sidebar follows the finger 1:1. On release it settles with a
+ * velocity-aware spring. A new touch during the spring freezes it exactly
+ * where it is, so it can be grabbed and dragged either way instead of waiting
+ * for the animation to finish. Taps and vertical scrolling are left untouched.
  */
 (function () {
     'use strict';
@@ -33,6 +40,10 @@
     var SPRING_REST_VELOCITY = 60;    // px per second
     var MAX_SPRING_STEP = 0.008;      // seconds per integration step
     var SWIPE_CLASS = 'chatdemo-sidebar-swiping';
+    // The web app uses this exact query to choose between the mobile drawer
+    // and the permanent desktop sider.
+    var DESKTOP_QUERY = '(min-width: 768px)';
+    var layoutMedia = window.matchMedia ? window.matchMedia(DESKTOP_QUERY) : null;
 
     var gesture = null;
     var animation = null;
@@ -44,6 +55,7 @@
     var suppressClickUntil = 0;
     var tapClickGuardUntil = 0;
     var tapClickGuardElement = null;
+    var pendingOpenTap = null;
     var observer = null;
 
     function now() {
@@ -73,10 +85,24 @@
         return findButton([/close\s*sidebar/i, /收起边栏/, /关闭边栏/]);
     }
 
-    // The drawer and its mask share the "drawer" prefix, but the mask is
-    // "drawerMask-..." so it does not match this selector.
-    function drawer() {
+    function isDesktopLayout() {
+        return layoutMedia ? layoutMedia.matches : window.innerWidth >= 768;
+    }
+
+    // The mobile drawer and its mask share the "drawer" prefix, but the mask
+    // is "drawerMask-..." so it does not match this selector.
+    function mobileDrawer() {
         return document.querySelector('[class*="drawer-"]:not([class*="drawerMask-"])');
+    }
+
+    function desktopSider() {
+        // The mobile drawer reuses the same sider component with an extra
+        // "mobile-" class; only the wide-layout flex child is animatable here.
+        return document.querySelector('[class*="sider-"]:not([class*="mobile-"])');
+    }
+
+    function activeSidebar() {
+        return isDesktopLayout() ? desktopSider() : mobileDrawer();
     }
 
     function mask() {
@@ -84,7 +110,7 @@
     }
 
     function isOpen() {
-        return !!drawer();
+        return !!activeSidebar();
     }
 
     function hasBlockingOverlay() {
@@ -122,12 +148,38 @@
         if (isTextEntry(target) || isHorizontalScroller(target)) {
             return false;
         }
-        var active = document.activeElement;
-        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA'
-                || active.tagName === 'SELECT')) {
+        return true;
+    }
+
+    function canStartCloseSwipe(target) {
+        if (!isDesktopLayout()) {
+            // The mobile drawer owns a full-screen mask, so every touch outside
+            // the drawer is a close gesture.
+            return true;
+        }
+        if (hasBlockingOverlay()) {
+            return false;
+        }
+        if (isTextEntry(target) || isHorizontalScroller(target)) {
             return false;
         }
         return true;
+    }
+
+    // In the wide layout the collapsed sidebar is represented by a small
+    // floating button group. Clicking its open button unmounts the whole group
+    // immediately, so a tracked swipe starting inside it would lose its touch
+    // target and freeze mid-animation. Treat that area as buttons: taps open
+    // with the spring animation, and a right swipe opens immediately.
+    function isInsideCollapsedGroup(target) {
+        return !!(isDesktopLayout() && target && target.closest
+                && target.closest('[class*="collapsed-"]'));
+    }
+
+    function isOpenButtonTarget(target) {
+        var button = openButton();
+        return !!(button && target && target.closest
+                && target.closest('button') === button);
     }
 
     function translateX(element) {
@@ -153,15 +205,40 @@
                 && document.documentElement.contains(element));
     }
 
-    function setTransform(element, x) {
-        element.style.transition = 'none';
-        element.style.willChange = 'transform';
-        element.style.transform = 'translate3d(' + x + 'px, 0, 0)';
+    function readPosition(element) {
+        if (isDesktopLayout()) {
+            var margin = parseFloat(window.getComputedStyle(element).marginLeft);
+            return isNaN(margin) ? 0 : margin;
+        }
+        return translateX(element);
     }
 
-    function clearStyles(element) {
+    function writePosition(element, x) {
+        element.style.transition = 'none';
+        if (isDesktopLayout()) {
+            // A flex item with width W and margin-left -W occupies no space and
+            // is clipped by the frame, so the main column expands to full width.
+            element.style.willChange = 'margin-left';
+            element.style.marginLeft = x + 'px';
+        } else {
+            element.style.willChange = 'transform';
+            element.style.transform = 'translate3d(' + x + 'px, 0, 0)';
+        }
+    }
+
+    function finishPosition(element) {
         element.style.transition = '';
         element.style.willChange = '';
+        if (isDesktopLayout()) {
+            // Back to the natural margin; the sider stays fully open.
+            element.style.marginLeft = '';
+        }
+    }
+
+    function clearPosition(element) {
+        element.style.transition = '';
+        element.style.willChange = '';
+        element.style.marginLeft = '';
         element.style.transform = '';
     }
 
@@ -173,13 +250,16 @@
         }
     }
 
-    function drawerWidth() {
-        var openDrawer = drawer();
-        if (openDrawer) {
-            var measured = openDrawer.getBoundingClientRect().width;
+    function sidebarWidth(element) {
+        if (element) {
+            var measured = element.getBoundingClientRect().width;
             if (measured > 0) {
                 return measured;
             }
+        }
+        if (isDesktopLayout()) {
+            // Matches .sider-ac14ac: width 261px.
+            return Math.min(261, window.innerWidth);
         }
         // Matches .mobile-ac14ac: width 300px; max-width calc(100vw - 48px)
         return Math.min(300, window.innerWidth - 48);
@@ -212,7 +292,7 @@
         cancelPendingUnmount();
     }
 
-    function scheduleUnmount() {
+    function scheduleUnmount(element) {
         cancelPendingUnmount();
         var token = pendingUnmountToken;
         pendingUnmountTimer = setTimeout(function () {
@@ -220,30 +300,38 @@
             if (token !== pendingUnmountToken) {
                 return;
             }
-            var openDrawer = drawer();
-            if (!openDrawer) {
+            var openSidebar = element && isAttached(element)
+                ? element
+                : activeSidebar();
+            if (!openSidebar) {
                 return;
             }
-            // The mask owns the app's close action; a programmatic click is
-            // not intercepted by the click handler below (it is not trusted).
-            var clickTarget = mask();
+            var width = sidebarWidth(openSidebar);
+            // The mobile mask owns the app's close action; the desktop sider
+            // has a close button in its header. A programmatic click is not
+            // intercepted by the click handler below (it is not trusted).
+            var clickTarget = isDesktopLayout() ? null : mask();
+            if (!clickTarget) {
+                clickTarget = closeButton();
+            }
             if (clickTarget) {
                 clickTarget.click();
-            } else {
-                var button = closeButton();
-                if (button) {
-                    button.click();
-                }
             }
             setTimeout(function () {
                 if (token !== pendingUnmountToken) {
                     return;
                 }
-                // Only finish the drawer that was being closed; a new one may
+                // Only finish the sidebar that was being closed; a new one may
                 // have been opened in the meantime.
-                var stillOpen = drawer();
-                if (stillOpen && stillOpen === openDrawer) {
-                    clearStyles(stillOpen);
+                var stillOpen = activeSidebar();
+                if (stillOpen && stillOpen === openSidebar) {
+                    if (isDesktopLayout()) {
+                        // Keep it off-screen instead of snapping it back open
+                        // if the app ignored the first close request.
+                        writePosition(stillOpen, -width);
+                    } else {
+                        clearPosition(stillOpen);
+                    }
                     var fallback = closeButton();
                     if (fallback) {
                         fallback.click();
@@ -254,9 +342,9 @@
     }
 
     /**
-     * Runs a critically damped spring from the drawer's current position to
+     * Runs a critically damped spring from the sidebar's current position to
      * target. velocity is in px/ms and carries the finger's fling into the
-     * animation. At the closed edge the drawer is handed back to the app once
+     * animation. At the closed edge the sidebar is handed back to the app once
      * it is fully off-screen.
      */
     function springTo(element, target, velocity) {
@@ -265,23 +353,23 @@
         }
         cancelAnimation();
 
-        var width = element.getBoundingClientRect().width || drawerWidth();
+        var width = sidebarWidth(element);
         var min = -width;
         target = clamp(target, min, 0);
 
-        var x = translateX(element);
+        var x = readPosition(element);
         var v = (velocity || 0) * 1000;
         var token = animationToken;
         var last = now();
         var anim = {element: element, target: target, token: token, raf: 0};
         animation = anim;
-        setTransform(element, x);
+        writePosition(element, x);
 
         function frame(t) {
             if (!animation || animation.token !== token) {
                 return;
             }
-            if (!isAttached(element) || element !== drawer()) {
+            if (!isAttached(element) || element !== activeSidebar()) {
                 animation = null;
                 return;
             }
@@ -313,16 +401,20 @@
                 }
             }
 
-            setTransform(element, x);
+            writePosition(element, x);
 
             if (Math.abs(x - target) < SPRING_REST_DISTANCE
                     && Math.abs(v) < SPRING_REST_VELOCITY) {
-                setTransform(element, target);
-                element.style.willChange = '';
+                writePosition(element, target);
+                if (target >= -0.01) {
+                    finishPosition(element);
+                } else {
+                    element.style.willChange = '';
+                }
                 animation = null;
                 anim.raf = 0;
                 if (target <= min + 0.01) {
-                    scheduleUnmount();
+                    scheduleUnmount(element);
                 }
                 return;
             }
@@ -353,9 +445,7 @@
     }
 
     function targetFor(g, element) {
-        var width = g.width || (element
-            ? element.getBoundingClientRect().width
-            : drawerWidth());
+        var width = g.width || sidebarWidth(element);
         var x = clamp(g.x, -width, 0);
         var progress = (x + width) / width;
         var velocity = sampleVelocity(g);
@@ -397,7 +487,7 @@
         }
         cancelPendingUnmount();
         clearPendingRelease();
-        pendingRelease = {target: 0, velocity: 0, width: drawerWidth()};
+        pendingRelease = {target: 0, velocity: 0, width: sidebarWidth()};
         pendingReleaseTimer = setTimeout(function () {
             pendingReleaseTimer = 0;
             pendingRelease = null;
@@ -448,7 +538,7 @@
             return;
         }
         var g = gesture;
-        var element = g.element || drawer();
+        var element = g.element || activeSidebar();
         if (g.claimed && element && isAttached(element)) {
             var target = targetFor(g, element);
             gesture = null;
@@ -461,16 +551,30 @@
 
     function onTouchStart(event) {
         if (event.touches.length !== 1) {
+            pendingOpenTap = null;
             abortGesture();
             return;
         }
 
         var touch = event.touches[0];
+        var target = touch.target || event.target;
         var open = isOpen();
         var mode = null;
+        pendingOpenTap = null;
         if (open) {
-            mode = 'drag';
-        } else if (canStartOpenSwipe(touch.target || event.target)) {
+            if (canStartCloseSwipe(target)) {
+                mode = 'drag';
+            }
+        } else if (isInsideCollapsedGroup(target)) {
+            if (isOpenButtonTarget(target)) {
+                pendingOpenTap = {
+                    startX: touch.clientX,
+                    startY: touch.clientY,
+                    startTime: now()
+                };
+            }
+            return;
+        } else if (canStartOpenSwipe(target)) {
             mode = 'open';
         }
         if (!mode) {
@@ -478,28 +582,28 @@
         }
 
         // A previous close may still have its fallback unmount scheduled;
-        // starting a new gesture supersedes it, even when the drawer is gone.
+        // starting a new gesture supersedes it, even when the sidebar is gone.
         cancelPendingUnmount();
         clearPendingRelease();
 
-        var element = open ? drawer() : null;
-        var width = element ? element.getBoundingClientRect().width : drawerWidth();
-        var base = element ? translateX(element) : -width;
+        var element = open ? activeSidebar() : null;
+        var width = element ? sidebarWidth(element) : sidebarWidth();
+        var base = element ? readPosition(element) : -width;
         var resumeTarget = null;
 
         if (element) {
             if (animation) {
                 // Freeze a settle animation where it is; this touch will decide
-                // whether to continue it or drag the drawer the other way.
+                // whether to continue it or drag the sidebar the other way.
                 resumeTarget = animation.target;
-                base = translateX(element);
+                base = readPosition(element);
                 cancelAnimation();
-                setTransform(element, base);
+                writePosition(element, base);
             } else {
-                // If the close animation just finished, keep the drawer around
+                // If the close animation just finished, keep the sidebar around
                 // so it can be pulled back before the app unmounts it.
                 cancelPendingUnmount();
-                base = translateX(element);
+                base = readPosition(element);
                 if (base <= -width + 0.5) {
                     resumeTarget = -width;
                 }
@@ -512,7 +616,7 @@
             startX: touch.clientX,
             startY: touch.clientY,
             startTime: time,
-            target: touch.target || event.target,
+            target: target,
             lastClientX: touch.clientX,
             lastClientY: touch.clientY,
             samples: [{t: time, x: touch.clientX}],
@@ -526,6 +630,30 @@
     }
 
     function onTouchMove(event) {
+        if (pendingOpenTap) {
+            if (event.touches.length !== 1) {
+                pendingOpenTap = null;
+                return;
+            }
+            var pendingTouch = event.touches[0];
+            var pendingDx = pendingTouch.clientX - pendingOpenTap.startX;
+            var pendingDy = pendingTouch.clientY - pendingOpenTap.startY;
+            if (pendingDx > CLAIM_DX
+                    && pendingDx > Math.abs(pendingDy) * CLAIM_RATIO) {
+                // The button is about to unmount, so it cannot drive a tracked
+                // gesture; open with the same spring instead of freezing.
+                pendingOpenTap = null;
+                suppressClickUntil = now() + 500;
+                animateOpenFromButton();
+                event.preventDefault();
+                event.stopPropagation();
+            } else if (Math.abs(pendingDy) > CLAIM_DX * 2) {
+                // Vertical scroll: release the touch to the page.
+                pendingOpenTap = null;
+            }
+            return;
+        }
+
         if (!gesture) {
             return;
         }
@@ -572,19 +700,28 @@
                 if (button) {
                     button.click();
                 }
-                var openDrawer = drawer();
-                if (openDrawer) {
-                    gesture.element = openDrawer;
-                    gesture.width = openDrawer.getBoundingClientRect().width
-                        || gesture.width;
+                var opened = activeSidebar();
+                if (opened) {
+                    gesture.element = opened;
+                    gesture.width = sidebarWidth(opened) || gesture.width;
                     gesture.base = -gesture.width;
+                    // Apply the current finger offset immediately so the first
+                    // frame after mounting already matches the finger.
+                    gesture.x = clamp(gesture.base + dx, -gesture.width, 0);
+                    writePosition(opened, gesture.x);
                 } else {
-                    // React mounts the drawer after the click; the mutation
-                    // observer applies the first transform before paint.
+                    // React mounts the sidebar after the click; the mutation
+                    // observer applies the first position before paint.
                     gesture.base = -gesture.width;
                 }
             } else {
                 if (Math.abs(dx) < CLAIM_DX) {
+                    return;
+                }
+                // A long press followed by a drag is text selection, not a
+                // close gesture.
+                if (now() - gesture.startTime > LONG_PRESS_MS || hasBlockingOverlay()) {
+                    finishWithoutClaim();
                     return;
                 }
                 gesture.claimed = true;
@@ -598,21 +735,35 @@
         var x = clamp(gesture.base + dx, -gesture.width, 0);
         gesture.x = x;
         if (!gesture.element) {
-            gesture.element = drawer();
+            gesture.element = activeSidebar();
             if (gesture.element) {
-                gesture.width = gesture.element.getBoundingClientRect().width
-                    || gesture.width;
+                gesture.width = sidebarWidth(gesture.element) || gesture.width;
                 gesture.base = -gesture.width;
                 x = clamp(gesture.base + dx, -gesture.width, 0);
                 gesture.x = x;
             }
         }
         if (gesture.element) {
-            setTransform(gesture.element, x);
+            writePosition(gesture.element, x);
         }
     }
 
     function onTouchEnd(event) {
+        if (pendingOpenTap) {
+            var pending = pendingOpenTap;
+            pendingOpenTap = null;
+            var endTouch = event.changedTouches && event.changedTouches[0];
+            var endDx = endTouch ? Math.abs(endTouch.clientX - pending.startX) : 0;
+            var endDy = endTouch ? Math.abs(endTouch.clientY - pending.startY) : 0;
+            if (endDx <= 10 && endDy <= 10 && now() - pending.startTime < 500) {
+                suppressClickUntil = now() + 500;
+                animateOpenFromButton();
+                event.preventDefault();
+                event.stopPropagation();
+            }
+            return;
+        }
+
         if (!gesture) {
             return;
         }
@@ -636,7 +787,7 @@
         setSwiping(false);
         suppressClickUntil = now() + 250;
 
-        var element = finished.element || drawer();
+        var element = finished.element || activeSidebar();
         var target = targetFor(finished, element);
 
         if (!element) {
@@ -659,6 +810,7 @@
     }
 
     function onTouchCancel() {
+        pendingOpenTap = null;
         abortGesture();
     }
 
@@ -720,27 +872,27 @@
             return;
         }
         observer = new MutationObserver(function () {
-            var mounted = drawer();
+            var mounted = activeSidebar();
 
             if (gesture && gesture.mode === 'open' && !gesture.element && mounted) {
                 gesture.element = mounted;
-                gesture.width = mounted.getBoundingClientRect().width || gesture.width;
+                gesture.width = sidebarWidth(mounted) || gesture.width;
                 gesture.base = -gesture.width;
                 gesture.x = clamp(
                     gesture.base + (gesture.lastClientX - gesture.startX),
                     -gesture.width,
                     0);
-                setTransform(mounted, gesture.x);
+                writePosition(mounted, gesture.x);
                 return;
             }
 
             if (pendingRelease && mounted) {
                 var release = pendingRelease;
                 clearPendingRelease();
-                var width = mounted.getBoundingClientRect().width || release.width;
-                setTransform(mounted, -width);
+                var width = sidebarWidth(mounted) || release.width;
+                writePosition(mounted, -width);
                 if (release.target < 0) {
-                    scheduleUnmount();
+                    scheduleUnmount(mounted);
                 } else {
                     springTo(mounted, 0, release.velocity);
                 }
@@ -750,11 +902,11 @@
     }
 
     function closeWithAnimation() {
-        var openDrawer = drawer();
-        if (!openDrawer) {
+        var openSidebar = activeSidebar();
+        if (!openSidebar) {
             return false;
         }
-        springTo(openDrawer, -openDrawer.getBoundingClientRect().width, 0);
+        springTo(openSidebar, -sidebarWidth(openSidebar), 0);
         return true;
     }
 
@@ -772,6 +924,28 @@
     (document.head || document.documentElement).appendChild(style);
 
     observeDrawerMounts();
+
+    // Rotation switches between the mobile drawer and the desktop sider. Stop
+    // any in-flight gesture/animation and drop inline offsets so a reused DOM
+    // node cannot keep an old transform or margin.
+    function onLayoutChange() {
+        gesture = null;
+        pendingOpenTap = null;
+        setSwiping(false);
+        cancelAnimation();
+        clearPendingRelease();
+        var element = activeSidebar();
+        if (element) {
+            clearPosition(element);
+        }
+    }
+    if (layoutMedia) {
+        if (layoutMedia.addEventListener) {
+            layoutMedia.addEventListener('change', onLayoutChange);
+        } else if (layoutMedia.addListener) {
+            layoutMedia.addListener(onLayoutChange);
+        }
+    }
 
     document.addEventListener('touchstart', onTouchStart, {passive: true, capture: true});
     document.addEventListener('touchmove', onTouchMove, {passive: false, capture: true});

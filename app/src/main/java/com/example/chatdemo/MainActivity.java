@@ -50,6 +50,7 @@ import java.util.List;
  *   - <input type="file">      -> system file picker (single and multiple)
  *   - getUserMedia({audio})    -> runtime RECORD_AUDIO permission + WebView grant
  *   - sidebar edge swipe       -> injected JS (res/raw/sidebar_swipe.js)
+ *   - thinking auto-collapse   -> injected JS (res/raw/thinking_autocollapse.js)
  */
 public class MainActivity extends Activity {
 
@@ -116,7 +117,8 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (url != null && url.startsWith("https://" + ASSET_HOST + "/")) {
-                    injectSidebarSwipe(view);
+                    injectRawScript(view, R.raw.sidebar_swipe);
+                    injectRawScript(view, R.raw.thinking_autocollapse);
                 }
             }
         });
@@ -175,12 +177,12 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The web bundle is prebuilt and its sidebar is mounted lazily without any
-     * transition, so the swipe gesture is injected on top of it instead of
-     * modifying the bundle. The script is idempotent and safe to inject again.
+     * The web bundle is prebuilt, so shell gestures and thinking-area motion
+     * are injected on top of it instead of modifying the bundle. Both scripts
+     * are idempotent and safe to inject again.
      */
-    private void injectSidebarSwipe(WebView view) {
-        try (InputStream in = getResources().openRawResource(R.raw.sidebar_swipe)) {
+    private void injectRawScript(WebView view, int rawResource) {
+        try (InputStream in = getResources().openRawResource(rawResource)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
             int read;
@@ -190,7 +192,7 @@ public class MainActivity extends Activity {
             String script = new String(out.toByteArray(), StandardCharsets.UTF_8);
             view.evaluateJavascript(script, null);
         } catch (IOException e) {
-            // Progressive enhancement: the page still works without the gesture.
+            // Progressive enhancement: the page still works without the script.
         }
     }
 

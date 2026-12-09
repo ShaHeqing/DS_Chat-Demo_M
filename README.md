@@ -18,7 +18,8 @@ app/src/main/
 ├── AndroidManifest.xml
 ├── java/com/example/chatdemo/MainActivity.java   # 唯一的 Java 文件
 ├── res/                                          # 主题、字符串、启动图标
-│   └── raw/sidebar_swipe.js                      # 注入的侧边栏滑动手势
+│   ├── raw/sidebar_swipe.js                      # 注入的侧边栏滑动手势
+│   └── raw/thinking_autocollapse.js              # 注入的思考内容自动折叠
 └── assets/                                       # 原样复制的网站（index.html + static/）
 ```
 
@@ -129,6 +130,25 @@ robocopy "<dist 目录>" "app\src\main\assets" /MIR
 脚本只在运行时驱动窄屏抽屉的 `transform` 或宽屏侧栏的 `margin-left`，所以网页
 升级后手势仍然可用。
 
+## 思考内容自动折叠
+
+网页包默认把每条助手消息的思考区全部展开，长思考会占满屏幕。壳层注入
+`app/src/main/res/raw/thinking_autocollapse.js`，行为对齐 DeepSeek 官方
+Android App：
+
+- 思考进行中只露出时间线的**尾部约 5 行预览**，随输出自动滚动，底部渐隐；
+- 点击标题可展开完整思考，再点一次回到尾部预览；
+- 标题变成「已思考（用时 N 秒）/ Thought for N seconds」时，思考内容
+  自动收起成一行标题，使用 300ms 高度收放 + 淡入淡出动画；
+- 打开历史会话时，已完成的思考区直接收起，不播放动画；
+- 手动展开的思考区在当前页面会话内保持展开（同一进程内切换会话再回来
+  仍然展开）；冷启动或刷新页面后恢复默认收起，与官方 App 一致；
+- 折叠动画途中再次点击会立即中断动画并反向展开；系统开启「减弱动态效果」
+  时跳过高度动画。
+
+折叠状态仍由网页自身的 React 状态管理，注入脚本只负责预览裁剪、选择时机、
+播放动画和记住当前进程内的手动展开选择，网页包保持原样。
+
 ## 当前实现的边界
 
 - 只支持文件与麦克风；摄像头/视频采集会被拒绝（`RESOURCE_VIDEO_CAPTURE`）。
@@ -140,6 +160,10 @@ robocopy "<dist 目录>" "app\src\main\assets" /MIR
   `drawer-` / `drawerMask-`（窄屏抽屉）、`sider-` / `collapsed-`（宽屏侧栏）
   等 DOM 结构和 768px 响应式断点；网页大改版后如果选择器失效，需要同步调整
   `sidebar_swipe.js`。
+- **思考折叠**：依赖 ReplyArea 的 `area-<hash>` / `title-<hash>` 类名、
+  `.ds-think-content .ds-markdown` 的行高，以及「已思考（用时 N 秒）/
+  Thought for N seconds」「正在思考 / Thinking」等标题文案；网页大改版后
+  如果结构或文案变化，需要同步调整 `thinking_autocollapse.js`。
 - **旋转**：通过 `configChanges` 保持页面不重建；旋转时壳层会取消进行中的手势/
   动画并清理内联位移，避免旧的 `transform` / `margin-left` 残留。
 
@@ -200,6 +224,45 @@ AVD `chatdemo_test`（Android 15 / API 35），横屏 WebView 视口 867×388：
 - 竖屏回归（412×843）：移动端抽屉宽度 300px，右滑 +40 / +100 / +150px 时
   抽屉位置为 −260 / −200 / −150px，弹簧展开正常；
 - 竖屏 ↔ 横屏旋转后没有残留的 `transform` / `margin-left`，布局切换正常。
+
+## 模拟器验证结果（2026-12-09，思考自动折叠）
+
+AVD `chatdemo_test`（Android 15 / API 35）。通过 App 自带的「导入聊天记录」
+导入包含长思考（26 段、约 2200px 高）和正式回答的真实会话，在真实 React
+组件上验证：
+
+- 打开历史会话后思考区自动收起，只保留「Thought for 14 seconds」一行；
+- 受信任触摸点击标题：思考区在 300ms 内从 0 展开到 2177px 并淡入，
+  动画结束后内联样式清理干净；再次点击按同样节奏收起并卸载；
+- 切换到新对话再打开该会话，手动展开状态保持；收起后再切换仍然保持收起；
+- 强制停止并重启 App 后重新打开该会话，恢复为默认收起；
+- 横屏（宽屏布局）下展开 1553px、收起动画正常；
+- 系统关闭动画（减弱动态效果）时，展开/收起立即完成，不播放动画；
+- 真实 DeepThink 流式对话（填入 API Key）：
+  - 思考中标题为「Thinking」，思考区保持展开；
+  - 标题变为「Thought for 1 second」时记录到 `height`/`opacity` 过渡，
+    约 300ms 后思考区卸载，正文继续流式输出；
+  - 回答结束后手动展开同样播放动画，并且不会被再次自动收起；
+- 合成 DOM 状态机测试覆盖「思考中 → 完成」自动收起、动画中断、快速连点
+  和短思考等分支；
+- 侧边栏边缘滑动/按钮展开收起回归正常，注入脚本无 JS 报错。
+
+## 模拟器验证结果（2026-12-10，对照官方 App）
+
+官方 App（2.10.1，Play x86_64 镜像 + ARM 转译）实测：
+
+- 思考中时间线只露出尾部约 5 行，随输出滚动，底部渐隐；
+- 点标题展开完整思考（从头显示），再点回到尾部预览；
+- 思考结束后只剩「Thought for N seconds」一行，正文继续流式输出。
+
+按此实现后的验证（AVD `chatdemo_test` + 真实 API Key）：
+
+- 思考中预览容器高度 125px（5.2 × 24px 行高），`scrollTop` 始终等于
+  `scrollHeight - clientHeight`，底部 mask 渐隐；
+- 点标题展开后 `max-height: none`、从内容开头显示；再点恢复 125px
+  尾部预览；
+- 思考结束（「Thought for 2 seconds」）后步骤容器卸载，只保留标题；
+- 预览期间消息高度固定，思考内容增长不再把聊天区顶出屏幕。
 
 ## 发布新版本
 
